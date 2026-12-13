@@ -2,6 +2,6 @@
 // secrets.h is listed in .gitignore so your password and key never reach GitHub.
 #pragma once
 
-#define WIFI_SSID            "Apna wifi"
-#define WIFI_PASSWORD        "zainansari24"
-#define THINGSPEAK_WRITE_KEY "LF6KCUSAKPB2ONLF"
+#define WIFI_SSID            "your-wifi-name"
+#define WIFI_PASSWORD        "your-wifi-password"
+#define THINGSPEAK_WRITE_KEY "YOUR_WRITE_API_KEY"
