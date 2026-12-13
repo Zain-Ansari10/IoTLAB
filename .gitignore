@@ -1,0 +1,2 @@
+# Wi-Fi password and ThingSpeak write key - never commit
+firmware/**/secrets.h
