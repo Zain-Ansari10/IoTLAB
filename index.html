@@ -183,7 +183,7 @@
  *  (Channel ID is on the channel page; Read API Key only needed if
  *   the channel is Private. Leave "" for a Public channel.)
  * ================================================================= */
-const CHANNEL_ID   = "2791234";
+const CHANNEL_ID   = "3618799";
 const READ_API_KEY = "";
 
 const REFRESH_MS = 20000;            // match the ESP32 upload interval
@@ -200,7 +200,8 @@ const readKey = params.get("key") || READ_API_KEY;
 let rangeMin = 1440;
 let rows = [];          // [{t: Date, temp, hum, heat}]
 let lastTime = null;
-let lastReading = null;  // newest reading (for the cards)
+let lastReading = null;
+let loadError = false;  // newest reading (for the cards)
 
 /* ---------- helpers ---------- */
 const $ = id => document.getElementById(id);
@@ -248,6 +249,8 @@ async function loadThingSpeak() {
   if (rangeMin > 1440) url += "&average=30";
   if (readKey) url += `&api_key=${encodeURIComponent(readKey)}`;
   const res = await fetch(url, { cache: "no-store" });
+  if (res.status === 400 || res.status === 404)
+    throw new Error(`ThingSpeak refused channel ${channel} (HTTP ${res.status}). The channel is private: on ThingSpeak open the channel → Sharing tab → "Share channel view with everyone", or put the Read API Key in READ_API_KEY.`);
   if (!res.ok) throw new Error(`ThingSpeak HTTP ${res.status}`);
   const data = await res.json();
   if (data === -1 || !data.feeds) throw new Error("Channel not found or private (check CHANNEL_ID / READ_API_KEY)");
@@ -302,6 +305,7 @@ async function refresh() {
   }
   try {
     const [feed, latest] = await Promise.all([loadThingSpeak(), loadLatest()]);
+    loadError = false;
     rows = feed;
     const last = latest || rows[rows.length - 1] || null;
     lastReading = last;
@@ -311,14 +315,15 @@ async function refresh() {
     updateAge();
   } catch (err) {
     console.error(err);
-    setStatus("critical", "Can't reach ThingSpeak");
+    loadError = true;
+    setStatus("critical", "Can't load data");
     showBanner("<strong>Error loading data:</strong> " + escapeHtml(err.message));
   }
 }
 function escapeHtml(s) { const d = document.createElement("div"); d.textContent = s; return d.innerHTML; }
 
 function updateAge() {
-  if (DEMO || !channel) return;
+  if (DEMO || !channel || loadError) return;
   if (!lastTime) { setStatus("warning", "Waiting for first reading"); $("m-updated").textContent = "No data yet"; return; }
   const age = Date.now() - lastTime.getTime();
   $("m-updated").textContent = "Updated " + ago(age);
