@@ -34,7 +34,7 @@
 #include "secrets.h"   // WIFI_SSID, WIFI_PASSWORD, THINGSPEAK_WRITE_KEY_NODE1/2
 
 // ---------- Which board is this? Change to 2 for the second ESP32 ----------
-#define NODE_ID 2
+#define NODE_ID 1
 
 #if NODE_ID == 1
   #define THINGSPEAK_WRITE_KEY THINGSPEAK_WRITE_KEY_NODE1
