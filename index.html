@@ -176,6 +176,10 @@
   </footer>
 </main>
 
+<!-- MQTT client for real-time readings (pinned version + integrity hash) -->
+<script src="https://cdn.jsdelivr.net/npm/mqtt@5.10.1/dist/mqtt.min.js"
+        integrity="sha384-u4uqeACkFcoKl57rBQJHVGDd1pqhW4w8X3WjTu1ZksPdxoLqdt34jpoNkJisE25W"
+        crossorigin="anonymous"></script>
 <script>
 /* =================================================================
  *  CONFIG – one entry per ESP32 node, each with its OWN ThingSpeak channel.
@@ -183,12 +187,18 @@
  *  readKey: only needed if that channel is Private; "" for Public.
  * ================================================================= */
 const NODES = [
-  { name: "Node 1", channel: "3618799", readKey: "" },
-  { name: "Node 2", channel: "3625294", readKey: "" },
+  { name: "Node 1", channel: "3618799", readKey: "", topic: "node1" },
+  { name: "Node 2", channel: "3625294", readKey: "", topic: "node2" },
 ];
 
-const REFRESH_MS = 20000;            // match the ESP32 upload interval
-const STALE_MS   = 2 * 60 * 1000;    // no data for 2 min -> "offline"
+/* Real-time readings over MQTT. MQTT_PREFIX must match the ESP32 sketch. */
+const MQTT_URL    = "wss://broker.hivemq.com:8884/mqtt";
+const MQTT_PREFIX = "iotlab/8ca1b765";
+
+const REFRESH_MS    = 20000;            // ThingSpeak history refresh
+const STALE_MS      = 2 * 60 * 1000;    // history only: no data for 2 min -> "offline"
+const LIVE_STALE_MS = 10 * 1000;        // real-time: no reading for 10 s -> "offline"
+const LIVE_KEEP_MS  = 10 * 60 * 1000;   // keep 2-s live points this long; older ones come from ThingSpeak
 const GAP_MS     = 5 * 60 * 1000;    // break a line across gaps > 5 min
 const TABLE_ROWS = 300;
 const COLORS     = ["var(--n1)", "var(--n2)", "var(--n3)"];
@@ -199,10 +209,14 @@ const DEMO = new URLSearchParams(location.search).has("demo");
 let rangeMin = 1440;
 const nodes = NODES.map((n, i) => ({
   ...n, color: COLORS[i % COLORS.length],
-  rows: [],          // [{t: Date, temp, hum, heat}] in the selected range
-  last: null,        // newest reading, whatever the range
+  rows: [],          // what the charts show: ThingSpeak history + live points
+  history: [],       // [{t: Date, temp, hum, heat}] from ThingSpeak, every 20 s
+  live: [],          // readings pushed over MQTT, every 2 s
+  last: null,        // newest reading from either source
+  gotLive: false, mqttStatus: null,
   error: null, loaded: false, card: null
 }));
+let mqttUp = false;
 
 /* ---------- helpers ---------- */
 const $ = id => document.getElementById(id);
@@ -232,6 +246,7 @@ function minMax(vals) {
 }
 function ago(ms) {
   const s = Math.round(ms / 1000);
+  if (s < 2) return "just now";
   if (s < 60) return s + " s ago";
   const m = Math.round(s / 60);
   if (m < 60) return m + " min ago";
@@ -254,21 +269,25 @@ function setPill(node, kind, text) {
 }
 function nodeStatus(n) {
   if (DEMO) return ["warning", "Simulated"];
-  if (!n.channel) return ["none", "Not set up"];
-  if (!n.loaded) return ["none", "Loading…"];
-  if (n.error) return ["critical", "Can't load data"];
+  if (!n.channel && !n.gotLive) return ["none", "Not set up"];
+  if (!n.loaded && !n.last) return ["none", "Loading…"];
+  if (n.error && !n.last) return ["critical", "Can't load data"];
   if (!n.last) return ["warning", "Waiting for first reading"];
   const age = Date.now() - n.last.t.getTime();
-  if (age > STALE_MS) return ["warning", "Offline · last seen " + ago(age)];
-  return ["good", "Live"];
+  const realtime = mqttUp && n.gotLive;
+  if (n.mqttStatus === "offline" || age > (realtime ? LIVE_STALE_MS : STALE_MS))
+    return ["warning", "Offline · last seen " + ago(age)];
+  return ["good", realtime ? "Live · real-time" : "Live"];
 }
 function updateStatuses() {
+  $("subtitle").textContent = `${nodes.length} ESP32 + DHT21 sensor node${nodes.length > 1 ? "s" : ""} · ` +
+    (mqttUp ? "real-time, a reading every 2 s" : "updates every 20 s");
   let live = 0, configured = 0, errors = 0;
   for (const n of nodes) {
     const [kind, text] = nodeStatus(n);
     setPill(n.card.status, kind, text);
     n.card.updated.textContent = !n.last ? "" : DEMO ? "Simulated data" : "Updated " + ago(Date.now() - n.last.t.getTime());
-    if (n.channel) configured++;
+    if (n.channel || n.gotLive) configured++;
     if (kind === "good") live++;
     if (kind === "critical") errors++;
   }
@@ -368,7 +387,7 @@ function makeDemo(i) {
 
 async function refresh() {
   if (DEMO) {
-    nodes.forEach((n, i) => { n.rows = makeDemo(i); n.last = n.rows[n.rows.length - 1]; n.loaded = true; n.error = null; });
+    nodes.forEach((n, i) => { n.history = n.rows = makeDemo(i); n.last = n.rows[n.rows.length - 1]; n.loaded = true; n.error = null; });
     setBanner([{ strong: "Demo mode:", text: "every reading and chart below is simulated, not from your sensors. Remove ?demo from the URL to see real data." }]);
     return renderAll();
   }
@@ -376,8 +395,10 @@ async function refresh() {
     if (!n.channel) return;
     try {
       const [feed, last] = await Promise.all([loadFeed(n), loadLast(n)]);
-      n.rows = feed;
-      n.last = last || feed[feed.length - 1] || null;
+      n.history = feed;
+      const newest = last || feed[feed.length - 1] || null;
+      if (newest && (!n.last || newest.t > n.last.t)) n.last = newest;   // MQTT may already be newer
+      rebuildRows(n);
       n.error = null;
     } catch (err) {
       console.error(n.name, err);
@@ -394,10 +415,68 @@ async function refresh() {
   renderAll();
 }
 
+/* ---------- real-time (MQTT) ---------- */
+function rebuildRows(n) {
+  const cutoff = Date.now() - LIVE_KEEP_MS;
+  n.live = n.live.filter(r => r.t.getTime() >= cutoff);
+  const liveStart = n.live.length ? n.live[0].t.getTime() : Infinity;
+  n.rows = n.history.filter(r => r.t.getTime() < liveStart).concat(n.live);
+}
+
+let liveTimer = null;
+function onLiveReading() {
+  renderCards();                       // numbers update on every reading
+  updateStatuses();
+  if (!liveTimer) liveTimer = setTimeout(() => { liveTimer = null; renderCharts(); renderTable(); }, 1000);
+}
+
+function startMqtt() {
+  if (DEMO || !window.mqtt) return;    // no client library (offline / blocked): history only
+  const client = mqtt.connect(MQTT_URL, {
+    clientId: "iotlab-web-" + Math.random().toString(16).slice(2, 10),
+    reconnectPeriod: 3000, connectTimeout: 10000, clean: true
+  });
+  client.on("connect", () => {
+    mqttUp = true;
+    client.subscribe([MQTT_PREFIX + "/+/reading", MQTT_PREFIX + "/+/status"]);
+    updateStatuses();
+  });
+  client.on("close", () => { mqttUp = false; updateStatuses(); });
+  client.on("message", (topic, payload, packet) => {
+    const [nodeTopic, kind] = topic.slice(MQTT_PREFIX.length + 1).split("/");
+    const n = nodes.find(x => x.topic === nodeTopic);
+    if (!n) return;
+    const text = payload.toString();
+    if (kind === "status") { n.mqttStatus = text; updateStatuses(); return; }
+    if (kind !== "reading") return;
+    let d;
+    try { d = JSON.parse(text); } catch { return; }
+    if (!Number.isFinite(d.t) || !Number.isFinite(d.h)) return;
+    // ts = when the board took the reading (NTP time). A retained message without one is of unknown age: skip it.
+    if (!Number.isFinite(d.ts) && packet.retain) return;
+    const t = Number.isFinite(d.ts) ? new Date(d.ts * 1000) : new Date();
+    const r = { t, temp: d.t, hum: d.h, heat: Number.isFinite(d.hi) ? d.hi : NaN };
+    if (!n.last || r.t >= n.last.t) n.last = r;
+    const prev = n.live[n.live.length - 1];
+    if (!prev || r.t > prev.t) n.live.push(r);
+    if (!packet.retain) n.gotLive = true;
+    rebuildRows(n);
+    onLiveReading();
+  });
+}
+
 /* ---------- render ---------- */
 function renderAll() {
   renderCards();
   updateStatuses();
+  renderCharts();
+  renderTable();
+}
+
+// Don't redraw a chart under the reader's pointer: the tooltip would vanish every 2 s.
+let chartBusy = false, chartPending = false;
+function renderCharts() {
+  if (chartBusy) { chartPending = true; return; }
   const withData = nodes.filter(n => n.rows.length);
 
   const legend = $("legend");
@@ -414,10 +493,10 @@ function renderAll() {
   }));
   drawChart($("chart-temp"), series("temp"), { unit: "°C", name: "Temperature" });
   drawChart($("chart-hum"),  series("hum"),  { unit: "%",  name: "Humidity" });
-  renderTable();
 }
 
 function renderTable() {
+  if (!document.querySelector("details").open) return;   // only while the table is shown
   const body = $("table-body");
   body.textContent = "";
   const all = [];
@@ -535,6 +614,7 @@ function drawChart(box, series, opt) {
   let idx = times.length - 1;
   function show(i) {
     idx = i;
+    chartBusy = true;
     const t = times[i], x = X(t);
     cross.setAttribute("x1", x); cross.setAttribute("x2", x); cross.setAttribute("visibility", "visible");
     tipRows.textContent = "";
@@ -560,6 +640,8 @@ function drawChart(box, series, opt) {
     cross.setAttribute("visibility", "hidden");
     dots.forEach(d => d.setAttribute("visibility", "hidden"));
     tip.style.display = "none";
+    chartBusy = false;
+    if (chartPending) { chartPending = false; setTimeout(renderCharts, 0); }
   }
   hit.addEventListener("pointermove", e => {
     const r = svg.getBoundingClientRect();
@@ -586,10 +668,11 @@ document.querySelectorAll(".seg button").forEach(btn => {
 let resizeTimer;
 window.addEventListener("resize", () => { clearTimeout(resizeTimer); resizeTimer = setTimeout(renderAll, 150); });
 
-$("subtitle").textContent = `${nodes.length} ESP32 + DHT21 sensor node${nodes.length > 1 ? "s" : ""} · updates every 20 s`;
+document.querySelector("details").addEventListener("toggle", renderTable);
 buildCards();
 updateStatuses();
 refresh();
+startMqtt();
 setInterval(refresh, REFRESH_MS);
 setInterval(updateStatuses, 1000);
 </script>
