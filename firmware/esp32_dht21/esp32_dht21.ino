@@ -1,7 +1,7 @@
 /*
  * ESP32 + DHT21 (AM2301) temperature & humidity logger
  * --------------------------------------------------------------
- * Reads the DHT21 on GPIO32 and uploads readings to ThingSpeak.
+ * Reads the DHT21 on the pin set by DHTPIN and uploads readings to ThingSpeak.
  * The GitHub Pages dashboard (index.html in the repo root) reads
  * them back from ThingSpeak and shows live values + charts.
  *
@@ -13,23 +13,42 @@
  * Wiring (DHT21 / AM2301):
  *   Red    (VCC)  -> ESP32 3V3
  *   Black  (GND)  -> ESP32 GND
- *   Yellow (DATA) -> ESP32 GPIO32  (+ 10k pull-up DATA -> 3V3 recommended)
+ *   Yellow (DATA) -> node 1: GPIO32 (G32), node 2: GPIO23 (D23)
+ *                    (+ 10k pull-up DATA -> 3V3 recommended)
  *
  * Libraries (Arduino IDE -> Library Manager):
  *   - "DHT sensor library" by Adafruit
  *   - "Adafruit Unified Sensor" by Adafruit
  *
  * Before uploading: copy secrets.example.h to secrets.h and fill it in.
+ *
+ * Two nodes: each board uploads to its OWN ThingSpeak channel (one channel
+ * can't take two boards' uploads within the 15 s rate limit). Set NODE_ID
+ * below to 1 or 2 before uploading to each board.
  */
 
 #include <WiFi.h>
 #include <WiFiClientSecure.h>
 #include <HTTPClient.h>
 #include <DHT.h>
-#include "secrets.h"   // WIFI_SSID, WIFI_PASSWORD, THINGSPEAK_WRITE_KEY
+#include "secrets.h"   // WIFI_SSID, WIFI_PASSWORD, THINGSPEAK_WRITE_KEY_NODE1/2
+
+// ---------- Which board is this? Change to 2 for the second ESP32 ----------
+#define NODE_ID 2
+
+#if NODE_ID == 1
+  #define THINGSPEAK_WRITE_KEY THINGSPEAK_WRITE_KEY_NODE1
+  #define NODE_HOSTNAME        "iotlab-node1"
+  #define DHTPIN               32      // node 1: DHT21 data wire on G32
+#elif NODE_ID == 2
+  #define THINGSPEAK_WRITE_KEY THINGSPEAK_WRITE_KEY_NODE2
+  #define NODE_HOSTNAME        "iotlab-node2"
+  #define DHTPIN               23      // node 2: DHT21 data wire on D23
+#else
+  #error "NODE_ID must be 1 or 2"
+#endif
 
 // ---------- Settings ----------
-#define DHTPIN   32
 #define DHTTYPE  DHT21          // DHT21 = AM2301
 
 // ThingSpeak free accounts accept one update every 15 s; 20 s leaves margin.
@@ -45,6 +64,7 @@ bool connectWiFi() {
   if (WiFi.status() == WL_CONNECTED) return true;
 
   Serial.printf("Connecting to Wi-Fi \"%s\"", WIFI_SSID);
+  WiFi.setHostname(NODE_HOSTNAME);   // shows up by this name in your router
   WiFi.mode(WIFI_STA);
   WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
 
@@ -99,7 +119,7 @@ bool uploadReading(float tempC, float humidity, float heatIndexC) {
 void setup() {
   Serial.begin(115200);
   delay(200);
-  Serial.println("\nESP32 DHT21 logger starting");
+  Serial.printf("\nESP32 DHT21 logger starting - node %d\n", NODE_ID);
 
   dht.begin();
   delay(2000);            // DHT21 needs ~2 s after power-up
@@ -116,14 +136,14 @@ void loop() {
   float tempC    = dht.readTemperature();   // Celsius
 
   if (isnan(humidity) || isnan(tempC)) {
-    Serial.println("Failed to read DHT21 - check wiring on GPIO32. Retrying in 2 s.");
+    Serial.printf("Failed to read DHT21 - check wiring on GPIO%d. Retrying in 2 s.\n", DHTPIN);
     delay(2000);          // sensor can't be read faster than every 2 s
     return;
   }
 
   float heatIndexC = dht.computeHeatIndex(tempC, humidity, false);
-  Serial.printf("Temp: %.1f °C  Humidity: %.1f %%  Heat index: %.1f °C\n",
-                tempC, humidity, heatIndexC);
+  Serial.printf("[node %d] Temp: %.1f °C  Humidity: %.1f %%  Heat index: %.1f °C\n",
+                NODE_ID, tempC, humidity, heatIndexC);
 
   firstRun = false;
   lastUpload = millis();

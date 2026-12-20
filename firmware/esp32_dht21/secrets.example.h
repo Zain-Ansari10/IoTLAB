@@ -4,4 +4,7 @@
 
 #define WIFI_SSID            "your-wifi-name"
 #define WIFI_PASSWORD        "your-wifi-password"
-#define THINGSPEAK_WRITE_KEY "YOUR_WRITE_API_KEY"
+
+// One ThingSpeak channel per node: the Write API Key from each channel's "API Keys" tab.
+#define THINGSPEAK_WRITE_KEY_NODE1 "NODE1_WRITE_API_KEY"
+#define THINGSPEAK_WRITE_KEY_NODE2 "NODE2_WRITE_API_KEY"
